@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from dotenv import load_dotenv
 
-from routers import auth, crud, executor, problems, submissions, users
+from routers import auth, crud, executor, media, problems, submissions, users
 
 load_dotenv()
 app = FastAPI(title="CodeBenchAgent", version="0.1.0")
@@ -13,6 +13,7 @@ app.include_router(submissions.router)
 app.include_router(crud.router)
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(media.router)
 app.include_router(executor.router)
 
 
@@ -32,6 +33,9 @@ def health():
 
 
 if __name__ == "__main__":
+    import os
+
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    # 端口可用 PORT 环境变量覆盖（默认 8000，与 Next 端 CODEBENCH_API_URL 保持一致）
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=True)
