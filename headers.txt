@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+date: Mon, 23 Nov 2026 02:48:53 GMT
+server: uvicorn
+content-length: 115
+content-type: application/json
+set-cookie: cb_token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhMjUxYWI1Zi0zNDNkLTQ3MTgtODhjMS0xMDI5NDI4MGI4M2MiLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJuYW1lIjoiXHU2ZDRiXHU4YmQ1XHU3NTI4XHU2MjM3MDEiLCJpYXQiOjE3OTU0MDIxMzQsImV4cCI6MTc5NjAwNjkzNH0.AcvwqifH8cypJ8kVeu3ewkcE9806PS-mhha9QHaAUa0; HttpOnly; Max-Age=604800; Path=/; SameSite=lax
+
