@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+user_token.json
 
 .vercel
 .env*
