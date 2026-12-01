@@ -74,14 +74,18 @@ def save_schedule(request: Request, payload: dict = Body(...)):
     if not wiki_url:
         raise HTTPException(status_code=400, detail="缺少 wiki_url 参数")
     row = {"user_id": user_id, "wiki_url": wiki_url, **_validate(payload)}
-    # 标题由后端从拉取历史补齐（同用户同链接在 /docs 拉取时已落库），前端不传
-    try:
-        hist = (supabase.table("report_fetch_history").select("title")
-                .eq("user_id", user_id).eq("wiki_url", wiki_url)
-                .limit(1).execute().data)
-        row["title"] = (hist or [{}])[0].get("title")
-    except APIError:
-        row["title"] = None
+    # 标题：前端（文档列表行）可传，缺失时回退拉取历史（同用户同链接已落库）
+    title_input = (payload.get("title") or "").strip()
+    if title_input:
+        row["title"] = title_input
+    else:
+        try:
+            hist = (supabase.table("report_fetch_history").select("title")
+                    .eq("user_id", user_id).eq("wiki_url", wiki_url)
+                    .limit(1).execute().data)
+            row["title"] = (hist or [{}])[0].get("title")
+        except APIError:
+            row["title"] = None
     try:
         supabase.table("report_schedules").upsert(
             row, on_conflict="user_id,wiki_url").execute()

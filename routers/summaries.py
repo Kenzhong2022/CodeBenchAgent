@@ -28,6 +28,19 @@ def _resolve_doc_id(payload: dict) -> str:
         raise HTTPException(status_code=502, detail=f"解析文档 ID 失败: {e}")
 
 
+def _friendly_summary_error(e: Exception) -> str:
+    """@describe: 把模型调用底层异常翻译成用户可操作的提示。
+    Gemini 免费 API 对地区有限制（国内直连报 FAILED_PRECONDITION /
+    User location is not supported），需开启代理后使用。
+    """
+    msg = str(e)
+    if ("User location is not supported" in msg
+            or "FAILED_PRECONDITION" in msg):
+        return ("AI 模型服务在当前地区不可用：Gemini API 需要开启代理（VPN）才能访问，"
+                "请开启代理后重试，或在页面顶部切换其他可用模型")
+    return msg
+
+
 @router.post("/summaries")
 def create_summary(payload: dict = Body(...)):
     """总结一篇文档的最近一次 PDF 快照（Agent 自主调用工具 + 结构化输出 + 落库）。
@@ -43,7 +56,8 @@ def create_summary(payload: dict = Body(...)):
     try:
         return summarize_doc(doc_id, model=model)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"总结失败: {e}")
+        raise HTTPException(status_code=502,
+                            detail=f"总结失败: {_friendly_summary_error(e)}")
 
 
 @router.get("/summaries/{doc_id}")

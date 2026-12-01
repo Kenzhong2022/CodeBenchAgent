@@ -1,23 +1,16 @@
-"""日报任务接口：拉取文档列表、更新单篇快照（导出 PDF 落桶落库）、最近两次快照对比。
+"""日报任务接口：更新单篇快照（导出 PDF 落桶落库）、读快照记录。
 
 触发与 CLI 共享 jobs.feishu_report.sync_doc_snapshot；本路由只做转发与查询。
 身份一律从会话 Cookie（cb_token）解析，前端不传用户 id。
 """
-from datetime import datetime, timezone
-
 from fastapi import APIRouter, Body, HTTPException, Request
 from postgrest.exceptions import APIError
 
 from db import supabase
-from jobs.feishu_report import get_token, list_subtree_nodes, parse_wiki_link, sync_doc_snapshot
+from jobs.feishu_report import parse_wiki_link, sync_doc_snapshot
 from security import SESSION_COOKIE, decode_session_token
 
 router = APIRouter(prefix="/api/reports", tags=["后台-日报"])
-
-
-def _utcnow():
-    """@describe: 本机时钟生成 UTC ISO 时间戳（拉取历史去重排序用）。"""
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _current_user_id(request: Request) -> str:
@@ -29,84 +22,20 @@ def _current_user_id(request: Request) -> str:
     return payload["sub"]
 
 
-@router.get("/fetch-history")
-def get_fetch_history(request: Request, limit: int = 50):
-    """读当前登录用户的 wiki 链接拉取历史（最新在前）。"""
-    user_id = _current_user_id(request)
-    rows = (supabase.table("report_fetch_history")
-            .select("id,wiki_url,title,fetched_at")
-            .eq("user_id", user_id)
-            .order("fetched_at", desc=True)
-            .limit(min(limit, 100)).execute().data)
-    return {"ok": True, "history": rows}
-
-
-@router.post("/fetch-history")
-def upsert_fetch_history(request: Request, payload: dict = Body(...)):
-    """写入/更新当前用户的一条拉取历史（同链接去重，fetched_at 刷新为最新）。"""
-    user_id = _current_user_id(request)
-    wiki_url = (payload.get("wiki_url") or "").strip()
-    if not wiki_url:
-        raise HTTPException(status_code=400, detail="缺少 wiki_url 参数")
-    supabase.table("report_fetch_history").upsert({
-        "user_id": user_id, "wiki_url": wiki_url,
-        "title": payload.get("title"), "fetched_at": _utcnow(),
-    }, on_conflict="user_id,wiki_url").execute()
-    return {"ok": True}
-
-
-@router.delete("/fetch-history")
-def delete_fetch_history(request: Request, wiki_url: str):
-    """删除当前用户的一条拉取历史。"""
-    user_id = _current_user_id(request)
-    supabase.table("report_fetch_history").delete().eq(
-        "user_id", user_id).eq("wiki_url", wiki_url).execute()
-    return {"ok": True}
-
-
-@router.post("/docs")
-def list_wiki_docs(request: Request, payload: dict = Body(...)):
-    """根据 wiki 链接返回该链接自身及其之下全部文档列表。
-
-    拉取成功后顺带落库拉取历史：标题由后端从链接解析（子树首项即链接自身），
-    无需前端回传；同用户同链接去重，fetched_at 刷新为最新。
-    """
-    link = payload.get("wiki_url") or payload.get("wiki_node_token")
-    if not link:
-        raise HTTPException(status_code=400, detail="缺少 wiki_url 参数")
-    user_id = _current_user_id(request)
-    seed = parse_wiki_link(link)
-    try:
-        _space_id, nodes = list_subtree_nodes(get_token(), seed)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"拉取节点树失败: {e}")
-    docs = [{"node_token": n["node_token"], "doc_id": n.get("obj_token"),
-             "title": n.get("title") or "(无标题)", "obj_type": n.get("obj_type"),
-             "has_child": n.get("has_child", False),
-             "parent_node_token": n.get("parent_node_token")} for n in nodes]
-    try:
-        supabase.table("report_fetch_history").upsert({
-            "user_id": user_id, "wiki_url": link.strip(),
-            "title": nodes[0].get("title") if nodes else None,
-            "fetched_at": _utcnow(),
-        }, on_conflict="user_id,wiki_url").execute()
-    except APIError as e:
-        # 历史落库失败不影响文档列表主流程
-        print(f"[reports] fetch-history 落库失败: {e}")
-    return {"ok": True, "count": len(docs), "docs": docs}
-
-
 @router.post("/snapshots")
 def update_snapshots(payload: dict = Body(...)):
     """更新单篇文档快照：导出 PDF 上传桶并落库（revision 未变则跳过）。
 
-    入参：{"wiki_node_token": "..."}（支持传完整 wiki 链接）
+    入参：{"doc_id": "..."} 或 {"wiki_node_token": "..."}（支持传完整 wiki 链接）
     """
-    link = payload.get("wiki_node_token") or payload.get("wiki_url")
-    if not link:
-        raise HTTPException(status_code=400, detail="缺少 wiki_node_token 参数")
+    doc_id = (payload.get("doc_id") or "").strip()
+    link = (payload.get("wiki_node_token") or payload.get("wiki_url") or "").strip()
+    if not doc_id and not link:
+        raise HTTPException(status_code=400,
+                            detail="缺少 doc_id 或 wiki_node_token 参数")
     try:
-        result = sync_doc_snapshot(parse_wiki_link(link))
+        result = (sync_doc_snapshot(doc_id=doc_id) if doc_id
+                  else sync_doc_snapshot(parse_wiki_link(link)))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"更新快照失败: {e}")
     return {"ok": True, "count": 1, "results": [result]}
