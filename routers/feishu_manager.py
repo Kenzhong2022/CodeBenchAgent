@@ -10,6 +10,9 @@
 - GET /api/feishu-manager/wiki/nodes?space_id=&parent_node_token=：
   某层级的直属子节点懒加载（前端展开 has_child 节点时按需调用，
   不做全量递归；接口同节点列表接口，仅追加 parent_node_token 参数）
+- GET /api/feishu-manager/file-statistics?file_token=&file_type=&refresh=：
+  单个文件流量统计（uv/pv/点赞），前端「统计」按钮按需调用，结果落库
+  feishu_file_statistics，5 分钟内复用；docx 类型自动探测回退 doc→docx
 - GET /api/feishu-manager/oauth/start：生成带 state 的飞书授权链接（前端跳转用）
 - POST /api/feishu-manager/oauth/exchange：飞书回调后凭 code+state 换 token 落库
   （成功后清空该用户业务缓存）
@@ -34,6 +37,7 @@ from jobs.feishu_manager import (
     drive_children_for_user,
     drive_files_for_user,
     exchange_code,
+    file_statistics,
     get_user_openid,
     invalidate_user_cache,
     is_authorized,
@@ -51,16 +55,18 @@ _rl_lock = threading.Lock()
 _rl_last: dict[str, float] = {}
 
 
-def _check_rate_limit(user_id: str, endpoint: str) -> None:
+def _check_rate_limit(user_id: str, endpoint: str,
+                      window_seconds: float = _RATE_WINDOW_SECONDS) -> None:
     """@description: 用户维度滑动窗口限流；窗口内重复请求抛 429。
     进程内内存实现（单实例够用），多实例部署时再换集中式存储。
+    window_seconds 可为特定端点配置更短窗口（如手动点击驱动的统计查询）。
     """
     key = f"{user_id}:{endpoint}"
     now = time.monotonic()
     with _rl_lock:
         last = _rl_last.get(key, 0.0)
-        if now - last < _RATE_WINDOW_SECONDS:
-            wait = int(_RATE_WINDOW_SECONDS - (now - last)) + 1
+        if now - last < window_seconds:
+            wait = int(window_seconds - (now - last)) + 1
             raise HTTPException(
                 status_code=429, detail=f"请求过于频繁，请 {wait} 秒后再试")
         _rl_last[key] = now
@@ -173,6 +179,36 @@ def wiki_nodes(request: Request, space_id: str = "",
             status_code=429, detail=f"飞书接口触发频控，请稍后重试: {e}")
     except FeishuRemoteError as e:
         raise HTTPException(status_code=502, detail=f"Wiki 业务错误: {e}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"服务内部异常: {e}")
+
+
+@router.get("/file-statistics")
+def file_statistics_view(request: Request, file_token: str = "",
+                         file_type: str = "docx", refresh: bool = False):
+    """单个文件流量统计（uv/pv/点赞，antd Statistic 弹窗展示）：
+    前端点「统计」按钮时按需调用；jobs 层落库 feishu_file_statistics，
+    5 分钟内重复点击直接读库不触达飞书（refresh=true 强制回源）。
+    file_type：云盘行传 drive 的 type（docx 自动探测回退 doc→docx），
+    wiki 行固定传 "wiki"（实测该类型配 node_token，obj_token 会报 1069604）。
+    """
+    user_id = _current_user_id(request)
+    if not file_token:
+        raise HTTPException(status_code=400, detail="缺少 file_token")
+    # 手动点击驱动：按 token 维度 3 秒窗口，浏览不同文件的统计互不影响
+    _check_rate_limit(user_id, f"file_stats:{file_token}", 3.0)
+    try:
+        row = file_statistics(user_id, file_token, file_type, force=refresh)
+        return {"ok": True, **row}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FeishuAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except FeishuRateLimitError as e:
+        raise HTTPException(
+            status_code=429, detail=f"飞书接口触发频控，请稍后重试: {e}")
+    except FeishuRemoteError as e:
+        raise HTTPException(status_code=502, detail=f"统计接口业务错误: {e}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"服务内部异常: {e}")
 

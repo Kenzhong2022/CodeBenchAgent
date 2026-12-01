@@ -47,15 +47,24 @@ APP_SECRET = os.environ["FEISHU_APP_SECRET"]
 BASE = "https://open.feishu.cn/open-apis"
 
 # Drive 云盘只读 + Wiki 只读 + 基础用户信息（开放平台权限配置需与之一致）；
-# offline_access 必须带上，否则 code 换 token 不返回 refresh_token，无法续期
+# offline_access 必须带上，否则 code 换 token 不返回 refresh_token，无法续期。
+# IM 三个 scope（官方文档要求成对开启，缺一调用即报 230027 缺权限）：
+# - im:message：获取与发送单聊、群组消息（读/发的基础权限）
+# - im:message.p2p_msg:get_as_user：以用户身份读取单聊消息（读私聊的补充权限）
+# - im:message.send_as_user：以用户身份发送消息（代发回复的补充权限）
+# 修改 scope 后必须重新走 OAuth 授权，旧 token 不会自动获得新权限
 SCOPES = (
     "offline_access contact:user.base:readonly drive:drive:readonly "
     "drive:drive.metadata:readonly docx:document:readonly docx:document "
-    "wiki:wiki:readonly wiki:node:read"
+    "wiki:wiki:readonly wiki:node:read "
+    "im:message im:message.p2p_msg:get_as_user im:message.send_as_user"
 )
 
-# 飞书鉴权失效错误码：业务请求返回这些 code 时强制刷新 token 并重试一次
-_AUTH_FAIL_CODES = {99991661, 99991663, 99991668, 99991679, 230002}
+# 飞书鉴权失效错误码：业务请求返回这些 code 时强制刷新 token 并重试一次。
+# 注意不可加入 IM 的 230002（机器人不在会话中）：它是业务错误而非鉴权失效，
+# 若混入会导致「刷新 → 重试 → 仍 230002 → 抛 FeishuAuthError(401 重新授权)」
+# 的错误诊断链路，掩盖真实原因（私聊监控排障时已实际踩坑）
+_AUTH_FAIL_CODES = {99991661, 99991663, 99991668, 99991679}
 # 飞书频控错误码：命中立即抛 FeishuRateLimitError（分钟级窗口下请求内重试无意义，
 # 控频交给业务缓存与路由层入口限流）
 _RATE_LIMIT_CODE = 99991400
@@ -276,9 +285,47 @@ def api_get(token: str, path: str, params: Dict[str, Any] | None = None,
                     f"{_rate_limit_hint(resp_headers)}，请稍后再试",
                     wait_seconds=reset or 0)
             if code in _AUTH_FAIL_CODES:
-                raise FeishuAuthError("飞书授权已失效，请重新授权")
+                # 携带远端 code：鉴权失效与「缺用户授权」（99991679，scope
+                # 未授予）都会走到这里，只有带上 code 上层才能给出针对性提示
+                raise FeishuAuthError(
+                    f"飞书授权校验失败（远端 code={code}），请重新授权")
         else:
-            raise FeishuAuthError("飞书授权已失效，请重新授权")
+            raise FeishuAuthError(
+                f"飞书授权校验失败（远端 code={code}），请重新授权")
+    raise FeishuRemoteError(
+        f"飞书接口错误（code={code}）: {data.get('msg')} [{label or path}]")
+
+
+def _post_once(token: str, path: str, json_body: Dict[str, Any],
+               label: str, params: Dict[str, Any] | None = None):
+    """@description: 发起一次带用户 token 的业务 POST（不做重试），
+    返回 (解析后的 JSON, 响应头)，语义与 _get_once 对齐。
+    params 为 URL 查询参数（如发送消息接口的 receive_id_type）。
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = requests.post(f"{BASE}{path}", headers=headers,
+                         json=json_body, params=params, timeout=30)
+    return safe_json(resp, label=label or path), resp.headers
+
+
+def api_post_json(token: str, path: str, json_body: Dict[str, Any],
+                  label: str = "",
+                  params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    """@description: 业务 POST 统一封装，错误语义与 api_get 一致：
+    code=0 返回；频控（99991400）抛 FeishuRateLimitError（带 reset 秒数）；
+    其余远端错误抛 FeishuRemoteError。params 为 URL 查询参数（可选）。
+    """
+    data, resp_headers = _post_once(token, path, json_body, label, params)
+    code = data.get("code")
+    if code == 0:
+        return data
+    if code == _RATE_LIMIT_CODE:
+        reset = _rate_limit_reset_seconds(resp_headers)
+        logger.warning("飞书频控 [%s] code=99991400，恢复等待=%s 秒",
+                       label or path, reset if reset is not None else "未知")
+        raise FeishuRateLimitError(
+            f"飞书接口频控（{label or path}）{_rate_limit_hint(resp_headers)}，"
+            "请稍后再试", wait_seconds=reset or 0)
     raise FeishuRemoteError(
         f"飞书接口错误（code={code}）: {data.get('msg')} [{label or path}]")
 
@@ -489,6 +536,7 @@ def drive_files_for_user(user_id: str,
         except FeishuRateLimitError:
             _mark_blocked(user_id)
             raise
+        _backfill_drive_urls(token, files)
         return files
 
     files = call_with_rate_limit_wait(user_id, _fetch)
@@ -520,6 +568,7 @@ def drive_children_for_user(user_id: str, folder_token: str,
         except FeishuRateLimitError:
             _mark_blocked(user_id)
             raise
+        _backfill_drive_urls(token, files)
         return files
 
     files = call_with_rate_limit_wait(user_id, _fetch)
@@ -558,6 +607,51 @@ def drive_file_list(token: str, folder_token: str,
             break
         time.sleep(0.15)  # 节流防限流
     return result
+
+
+def drive_batch_query_urls(token: str, file_tokens: List[str]) -> Dict[str, str]:
+    """@description: 批量元数据接口 POST /drive/v1/metas/batch_query
+    （with_url=true）补全清单接口不保证返回的访问链接——官方文档明确
+    /drive/v1/files 不承诺返回 url，folder 类型必然为空。
+    一次最多 200 个 token，超出自动分批 + 节流；返回 {token: url}。
+    """
+    out: Dict[str, str] = {}
+    for start in range(0, len(file_tokens), 200):
+        batch = file_tokens[start:start + 200]
+        data = api_post_json(token, "/drive/v1/metas/batch_query",
+                             {"request_tokens": batch, "with_url": True},
+                             label="drive_metas")
+        for meta in (data.get("data") or {}).get("metas") or []:
+            url = (meta.get("url") or "").strip()
+            if meta.get("token") and url:
+                out[meta["token"]] = url
+        if start + 200 < len(file_tokens):
+            time.sleep(0.15)
+    return out
+
+
+def _backfill_drive_urls(token: str, files: List[Dict[str, Any]]) -> None:
+    """@description: 为 url 为空的非 folder 文件批量补访问链接（官方方案，
+    见 drive_batch_query_urls）。尽力而为：补链接失败只记日志，
+    不影响列表数据本身返回。
+    """
+    pending = [f.get("token") for f in files
+               if f.get("type") != "folder"
+               and f.get("token")
+               and not (f.get("url") or "").strip()]
+    if not pending:
+        return
+    try:
+        url_map = drive_batch_query_urls(token, pending)
+    except FeishuRateLimitError:
+        logger.warning("drive 元数据补链接触达频控，本次列表不带 url 返回")
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("drive 元数据补链接失败，本次列表不带 url 返回：%s", exc)
+        return
+    for f in files:
+        if f.get("token") in url_map:
+            f["url"] = url_map[f["token"]]
 
 
 def wiki_nodes_for_space(user_id: str, space_id: str,
@@ -629,15 +723,153 @@ def _fetch_space_nodes(token: str, space_id: str, space_name: str | None,
     return result
 
 
+# ========= 文件统计（GET /drive/v1/files/{file_token}/statistics） =========
+# 统计落库 5 分钟内视为新鲜：重复点击直接读库，不触达飞书（该接口为特殊频控，
+# 文档未给明确 QPS，按需查询 + 落库复用是最保守的调用方式）
+_STATS_FRESH_SECONDS = 300
+# 新版 docx 的 statistics file_type 官方枚举折叠未完全展示（已确认 doc/sheet/
+# mindnote/bitable/wiki），按探测回退：先试官方枚举中的 doc，参数/不存在类错误
+# 再试 docx，成功后按 file_token 记忆，同一文件后续点击不再重复探测
+_docx_type_cache: Dict[str, str] = {}
+_stats_probe_lock = threading.Lock()
+
+# statistics 接口特有错误的中文提示（远端 code -> 提示）
+_STATS_ERROR_HINTS = {
+    1069602: "参数错误：file_token 与 file_type 组合不匹配"
+             "（wiki 文档传 node_token + file_type=wiki，"
+             "实测 obj_token + wiki 不被接受）",
+    1069603: "无权限获取统计：当前用户可能无该文档权限，"
+             "或租户未开启「文档访问记录」功能",
+    1069604: "文档不存在：token 与 file_type 组合不匹配或文档已删除"
+             "（wiki 文档传 node_token + file_type=wiki；"
+             "或 obj_token + 真实类型如 docx）",
+}
+
+
+def _stats_hint(err_msg: str) -> str:
+    """@description: 从 FeishuRemoteError 消息解析远端 code，附加中文排查提示。"""
+    for code, hint in _STATS_ERROR_HINTS.items():
+        if f"code={code}" in err_msg:
+            return f"{err_msg}（提示：{hint}）"
+    return err_msg
+
+
+def _stats_fresh_row(user_id: str, file_token: str,
+                     force: bool) -> Dict[str, Any] | None:
+    """@description: 读最近一次落库的统计行；fetched_at 在 5 分钟内视为新鲜，
+    直接返回库内数据（force=True 时跳过，用于前端「刷新」按钮）。
+    """
+    if force:
+        return None
+    rows = (supabase.table("feishu_file_statistics")
+            .select("*").eq("owner_user_id", user_id)
+            .eq("file_token", file_token)
+            .order("fetched_at", desc=True).limit(1).execute().data)
+    if not rows:
+        return None
+    row = rows[0]
+    try:
+        fetched = datetime.fromisoformat(
+            str(row["fetched_at"]).replace("Z", "+00:00"))
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - fetched
+                <= timedelta(seconds=_STATS_FRESH_SECONDS)):
+            row["from_cache"] = True
+            return row
+    except (ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
+def file_statistics(user_id: str, file_token: str,
+                    file_type_hint: str = "docx", force: bool = False
+                    ) -> Dict[str, Any]:
+    """@description: 按需获取单个文件的流量统计（uv/pv/点赞）并落库：
+    - GET /drive/v1/files/{file_token}/statistics?file_type=...（user 身份，
+      需 drive:drive.metadata:readonly，现有授权已包含）；
+    - 落库行 5 分钟内直接复用（不触达飞书），force=True 强制回源；
+    - file_type 由前端按来源传入：云盘行传 drive 的 type 字段（docx 走
+      doc→docx 探测回退），wiki 行传 "wiki"（实测该枚举类型配的是节点的
+      node_token，而非 obj_token——obj_token+wiki 会报 1069604）；
+    - 成功后 upsert feishu_file_statistics（每人每 token 每类型一行，
+      fetched_at 刷新，历史不做追加——统计口径为累计值快照）。
+    """
+    token = (file_token or "").strip()
+    if not token:
+        raise ValueError("file_token 不能为空")
+    fresh = _stats_fresh_row(user_id, token, force)
+    if fresh is not None:
+        return fresh
+
+    hint = (file_type_hint or "docx").strip().lower()
+    if hint == "docx":
+        with _stats_probe_lock:
+            known = _docx_type_cache.get(token)
+        candidates = [known] if known else ["doc", "docx"]
+    else:
+        candidates = [hint]
+
+    access_token = get_user_token(user_id)
+    stats: Dict[str, Any] = {}
+    used_type = hint
+    last_err: Exception | None = None
+    for ft in candidates:
+        try:
+            data = api_get(
+                access_token, f"/drive/v1/files/{token}/statistics",
+                params={"file_type": ft}, label="file_statistics")
+            stats = (data.get("data") or {}).get("statistics") or {}
+            used_type = ft
+            break
+        except (FeishuAuthError, FeishuRateLimitError):
+            raise  # 鉴权/频控与 file_type 无关，探测无意义，直接上抛
+        except FeishuRemoteError as e:
+            # 仅参数类错误（1069602）与不存在（1069604）值得换类型重试；
+            # 权限类（1069603 等）换类型也解决不了，带提示直接抛出
+            if "code=1069602" in str(e) or "code=1069604" in str(e):
+                last_err = e
+                continue
+            raise FeishuRemoteError(_stats_hint(str(e))) from e
+    if stats == {} and last_err is not None:
+        raise FeishuRemoteError(_stats_hint(str(last_err))) from last_err
+
+    if hint == "docx":
+        with _stats_probe_lock:
+            _docx_type_cache[token] = used_type
+
+    row: Dict[str, Any] = {
+        "owner_user_id": user_id,
+        "file_token": token,
+        "file_type": used_type,
+        "uv": stats.get("uv"),
+        "pv": stats.get("pv"),
+        "like_count": stats.get("like_count"),
+        "uv_today": stats.get("uv_today"),
+        "pv_today": stats.get("pv_today"),
+        "like_count_today": stats.get("like_count_today"),
+        "stats_timestamp": stats.get("timestamp"),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    (supabase.table("feishu_file_statistics")
+     .upsert(row, on_conflict="owner_user_id,file_token,file_type").execute())
+    row["from_cache"] = False
+    return row
+
+
 # ========= CLI 测试入口（不走网页鉴权/限流，直接验证飞书链路） =========
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     arg = sys.argv[2] if len(sys.argv) > 2 else ""
-    if cmd not in ("drive", "wiki") or (cmd == "wiki" and len(sys.argv) > 3):
-        print("用法: python jobs/feishu_manager.py drive|wiki [space_id]")
+    if cmd not in ("drive", "wiki", "stats") or (
+            cmd == "wiki" and len(sys.argv) > 3):
+        print("用法: python jobs/feishu_manager.py drive|wiki [space_id]|stats "
+              "<file_token> [file_type]")
         print("说明: 取最近一次网页授权用户的凭证直接调用飞书接口，结果 JSON 输出")
         print("      wiki        拉「我的文档库」顶层节点（space_id=my_library）")
         print("      wiki <id>   拉指定空间的顶层节点")
+        print("      stats <token> [type]  拉单个文件统计并落库，"
+              "type 默认 docx（wiki 文档传 wiki + obj_token）")
         sys.exit(0)
     rows = (supabase.table("feishu_user_tokens").select("user_id")
             .neq("user_id", "__cli__")
@@ -650,13 +882,20 @@ if __name__ == "__main__":
         user_id = rows[0]["user_id"]
         if cmd == "drive":
             items, cached = drive_files_for_user(user_id)
-        elif arg:
-            items, cached = wiki_nodes_for_space(user_id, arg)
-        else:
-            items, cached = wiki_nodes_for_space(user_id, "my_library")
-        origin = "缓存" if cached else "飞书实时"
-        print(f"✅ {cmd} 成功（来源={origin}），{len(items)} 条：")
-        print(json.dumps(items, ensure_ascii=False, indent=2))
+            origin = "缓存" if cached else "飞书实时"
+            print(f"✅ {cmd} 成功（来源={origin}），{len(items)} 条：")
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        elif cmd == "wiki":
+            items, cached = wiki_nodes_for_space(
+                user_id, arg or "my_library")
+            origin = "缓存" if cached else "飞书实时"
+            print(f"✅ {cmd} 成功（来源={origin}），{len(items)} 条：")
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        elif cmd == "stats":
+            ft = sys.argv[3] if len(sys.argv) > 3 else "docx"
+            print("✅ 统计成功：", json.dumps(
+                file_statistics(user_id, arg, ft, force=True),
+                ensure_ascii=False, indent=2))
     except FeishuRateLimitError as e:
         print(f"⚠️ {e}")
         sys.exit(2)
