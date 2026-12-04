@@ -50,24 +50,27 @@ def _auth_detail(msg: str) -> str:
     return msg
 
 # 消息列表接口在飞书侧配额宽松（1000 次/分钟、50 次/秒），路由层窗口收窄到
-# 3 秒，验收时手动刷新不卡顿；轮询任务（下一步）由后台自行控制节奏
+# 3 秒防突发；命中窗口时在请求内等待剩余时间后放行（本地窗口是节流而非拒绝，
+# 前端保持加载态即可拿到数据，不会收到 429）；轮询任务（下一步）由后台自行
+# 控制节奏。飞书侧频控的等待重试由 jobs 层 call_with_rate_limit_wait 处理
 _MESSAGE_RATE_WINDOW_SECONDS = 3.0
 _rl_lock = threading.Lock()
 _rl_last: dict[str, float] = {}
 
 
 def _check_message_rate_limit(user_id: str) -> None:
-    """@description: 消息列表接口的独立限流（3 秒窗口），不与 drive/wiki 的
-    8 秒窗口共用，避免互相挤占。
+    """@description: 消息列表/发送接口的独立限流（3 秒窗口），不与 drive/wiki
+    的 8 秒窗口共用。命中窗口时按剩余时间在请求内等待后放行（记录放行时刻），
+    对前端透明；真正的飞书侧频控由 jobs 层等待重试兜底。
     """
     now = time.monotonic()
     with _rl_lock:
-        last = _rl_last.get(user_id, 0.0)
-        if now - last < _MESSAGE_RATE_WINDOW_SECONDS:
-            wait = int(_MESSAGE_RATE_WINDOW_SECONDS - (now - last)) + 1
-            raise HTTPException(
-                status_code=429, detail=f"请求过于频繁，请 {wait} 秒后再试")
-        _rl_last[user_id] = now
+        remaining = (_MESSAGE_RATE_WINDOW_SECONDS
+                     - (now - _rl_last.get(user_id, 0.0)))
+    if remaining > 0:
+        time.sleep(remaining + 0.05)
+    with _rl_lock:
+        _rl_last[user_id] = time.monotonic()
 
 
 @router.get("/monitors")

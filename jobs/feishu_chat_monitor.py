@@ -18,7 +18,9 @@
 - 消息列表接口参数为 container_id_type=chat + container_id=oc_xxx
   （不是 chat_id=），page_size 取值 1~50，默认按创建时间升序，必须显式传
   sort_type=ByCreateTimeDesc 才是最新在前；
-- 频控 1000 次/分钟、50 次/秒（2~5 秒轮询安全）；
+- 频控 1000 次/分钟、50 次/秒；命中时经 call_with_rate_limit_wait 按
+  x-ogw-ratelimit-reset 在请求内原地等待后自动重试（总等待 ≤45s、最多 3 次），
+  重试耗尽才把 429 返回给前端，限流对前端不可见；
 - 发送消息响应体 data 内含 chat_id，为当前用户与该对方的固定私聊会话 ID。
 
 已知官方限制（方案确认过的边界）：
@@ -44,6 +46,7 @@ from jobs.feishu_manager import (  # noqa: E402
     _get_open_id,
     api_get,
     api_post_json,
+    call_with_rate_limit_wait,
     get_user_token,
 )
 
@@ -114,7 +117,7 @@ def add_monitor_by_open_id(user_id: str, target_open_id: str,
     token = get_user_token(user_id)
     owner_open_id = _get_open_id(user_id, token)
     try:
-        resp = api_post_json(
+        resp = call_with_rate_limit_wait(user_id, lambda: api_post_json(
             token, "/im/v1/messages",
             {
                 "receive_id": target,
@@ -124,7 +127,7 @@ def add_monitor_by_open_id(user_id: str, target_open_id: str,
                     ensure_ascii=False),
             },
             params={"receive_id_type": "open_id"},
-            label="chat_init_send")
+            label="chat_init_send"))
     except FeishuRemoteError as e:
         raise _friendly_remote_error(e) from e
     chat_id = (resp.get("data") or {}).get("chat_id") or ""
@@ -145,12 +148,13 @@ def add_monitor_by_chat_id(user_id: str, chat_id: str) -> Dict[str, Any]:
     owner_open_id = _get_open_id(user_id, token)
     # 试拉 1 条做有效性验证：会话不存在 / 无权限 / 不可读在这一步即暴露
     try:
-        api_get(token, "/im/v1/messages", params={
-            "container_id_type": "chat",
-            "container_id": chat,
-            "sort_type": "ByCreateTimeDesc",
-            "page_size": 1,
-        }, label="chat_verify")
+        call_with_rate_limit_wait(user_id, lambda: api_get(
+            token, "/im/v1/messages", params={
+                "container_id_type": "chat",
+                "container_id": chat,
+                "sort_type": "ByCreateTimeDesc",
+                "page_size": 1,
+            }, label="chat_verify"))
     except FeishuRemoteError as e:
         raise _friendly_remote_error(e) from e
     _upsert_monitor_row(user_id, owner_open_id, chat, None)
@@ -200,7 +204,7 @@ def send_message_as_user(user_id: str, chat_id: str,
         raise ValueError("消息内容不能为空")
     token = get_user_token(user_id)
     try:
-        resp = api_post_json(
+        resp = call_with_rate_limit_wait(user_id, lambda: api_post_json(
             token, "/im/v1/messages",
             {
                 "receive_id": chat,
@@ -208,7 +212,7 @@ def send_message_as_user(user_id: str, chat_id: str,
                 "content": json.dumps({"text": content}, ensure_ascii=False),
             },
             params={"receive_id_type": "chat_id"},
-            label="chat_send")
+            label="chat_send"))
     except FeishuRemoteError as e:
         raise _friendly_remote_error(e) from e
     data = resp.get("data") or {}
@@ -262,10 +266,12 @@ def chat_messages(user_id: str, chat_id: str, page_size: int = 20,
     if page_token:
         params["page_token"] = page_token
     try:
-        data = api_get(token, "/im/v1/messages", params=params,
-                       label="chat_messages").get("data") or {}
+        resp = call_with_rate_limit_wait(
+            user_id, lambda: api_get(token, "/im/v1/messages", params=params,
+                                     label="chat_messages"))
     except FeishuRemoteError as e:
         raise _friendly_remote_error(e) from e
+    data = resp.get("data") or {}
     return {
         "chat_id": chat,
         "items": [_parse_message_item(m) for m in data.get("items", [])],
