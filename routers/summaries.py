@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, HTTPException
 from postgrest.exceptions import APIError
 
 from db import supabase
-from jobs.feishu_report import parse_wiki_link, resolve_doc_id, get_token
+from jobs.feishu.report import parse_wiki_link, resolve_doc_id, get_token
 from agents.llm import ALLOWED_MODELS
 from agents.summarizer import summarize_doc
 

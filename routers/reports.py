@@ -1,13 +1,13 @@
 """日报任务接口：更新单篇快照（导出 PDF 落桶落库）、读快照记录。
 
-触发与 CLI 共享 jobs.feishu_report.sync_doc_snapshot；本路由只做转发与查询。
+触发与 CLI 共享 jobs.feishu.report.sync_doc_snapshot；本路由只做转发与查询。
 身份一律从会话 Cookie（cb_token）解析，前端不传用户 id。
 """
 from fastapi import APIRouter, Body, HTTPException, Request
 from postgrest.exceptions import APIError
 
 from db import supabase
-from jobs.feishu_report import parse_wiki_link, sync_doc_snapshot
+from jobs.feishu.report import parse_wiki_link, sync_doc_snapshot
 from security import SESSION_COOKIE, decode_session_token
 
 router = APIRouter(prefix="/api/reports", tags=["后台-日报"])

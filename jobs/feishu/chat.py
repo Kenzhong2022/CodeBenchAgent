@@ -1,7 +1,7 @@
-"""飞书私聊监控（用户身份）：多组一对一私聊会话登记 + 会话消息列表读取。
+"""飞书私聊对话（用户身份）：多组一对一私聊会话登记 + 会话消息列表读取。
 
-与 jobs/feishu_manager.py 共用 OAuth 凭证与 api 封装（user_access_token，
-按后台登录用户隔离落库），本模块只负责「私聊监控」业务：
+与 auth / docs 共用 OAuth 凭证与 api 封装（jobs/feishu/_http.py + auth.py，
+user_access_token 按后台登录用户隔离落库），本模块只负责「私聊对话」业务：
 
 - add_monitor_by_open_id：以用户身份向对方 open_id 发一条初始化文本消息，
   从发送响应体提取该私聊会话的 chat_id（oc_xxx）并落库登记；
@@ -29,26 +29,25 @@
 
 本里程碑（步骤 1/2）只做「登记会话 + 拉取消息列表」；断点轮询、Agent 草稿、
 人工确认代发属于后续里程碑，last_read_message_id 字段先留空。
+
+CLI：python -m jobs.feishu.chat list|messages <chat_id>|add_open <ou_xxx>
+|add_chat <oc_xxx>|send <chat_id> <text>
 """
 import json
 import sys
-from pathlib import Path
 from typing import Any, Dict, List
 
-# 支持直接 `python jobs/feishu_chat_monitor.py ...` 运行（sys.path[0] 是 jobs/）
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from db import supabase
 
-from db import supabase  # noqa: E402  # 依赖上面的 sys.path 处理
-from jobs.feishu_manager import (  # noqa: E402
+from ._http import (
     FeishuAuthError,
     FeishuRateLimitError,
     FeishuRemoteError,
-    _get_open_id,
     api_get,
     api_post_json,
     call_with_rate_limit_wait,
-    get_user_token,
 )
+from .auth import _get_open_id, get_user_token
 
 # IM 常见业务错误码 → 排查提示（命中即在异常文案里追加，前端直接可读）
 _IM_ERROR_HINTS = {
@@ -282,45 +281,45 @@ def chat_messages(user_id: str, chat_id: str, page_size: int = 20,
 
 # ========= CLI 测试入口（取最近一次网页授权用户的凭证直连验证） =========
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    arg = sys.argv[2] if len(sys.argv) > 2 else ""
-    usage = ("用法: python jobs/feishu_chat_monitor.py "
-             "list | messages <chat_id> | add_open <ou_xxx> | add_chat <oc_xxx> "
-             "| send <chat_id> <text>")
-    if cmd not in ("list", "messages", "add_open", "add_chat", "send"):
-        print(usage)
+    _cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    _arg = sys.argv[2] if len(sys.argv) > 2 else ""
+    _usage = ("用法: python -m jobs.feishu.chat "
+              "list | messages <chat_id> | add_open <ou_xxx> | add_chat <oc_xxx> "
+              "| send <chat_id> <text>")
+    if _cmd not in ("list", "messages", "add_open", "add_chat", "send"):
+        print(_usage)
         sys.exit(0)
-    if cmd == "send" and (not arg or len(sys.argv) < 4):
+    if _cmd == "send" and (not _arg or len(sys.argv) < 4):
         print("send 需要两个参数：chat_id 与消息文本")
         sys.exit(1)
-    rows = (supabase.table("feishu_user_tokens").select("user_id")
-            .order("updated_at", desc=True).limit(1).execute().data)
-    if not rows:
+    _rows = (supabase.table("feishu_user_tokens").select("user_id")
+             .order("updated_at", desc=True).limit(1).execute().data)
+    if not _rows:
         print("落库中无用户凭证，请先在网页端完成飞书授权")
         sys.exit(1)
-    user_id = rows[0]["user_id"]
+    _user_id = _rows[0]["user_id"]
     try:
-        if cmd == "list":
-            monitors = list_monitors(user_id)
-            print(f"✅ {len(monitors)} 个监控会话：")
-            print(json.dumps(monitors, ensure_ascii=False, indent=2))
-        elif cmd == "messages":
-            result = chat_messages(user_id, arg, page_size=10)
-            print(f"✅ 会话 {arg} 最近 {len(result['items'])} 条消息"
-                  f"（has_more={result['has_more']}）：")
-            print(json.dumps(result["items"], ensure_ascii=False, indent=2))
-        elif cmd == "add_open":
+        if _cmd == "list":
+            _monitors = list_monitors(_user_id)
+            print(f"✅ {len(_monitors)} 个监控会话：")
+            print(json.dumps(_monitors, ensure_ascii=False, indent=2))
+        elif _cmd == "messages":
+            _result = chat_messages(_user_id, _arg, page_size=10)
+            print(f"✅ 会话 {_arg} 最近 {len(_result['items'])} 条消息"
+                  f"（has_more={_result['has_more']}）：")
+            print(json.dumps(_result["items"], ensure_ascii=False, indent=2))
+        elif _cmd == "add_open":
             print("✅ 已登记：", json.dumps(
-                add_monitor_by_open_id(user_id, arg),
+                add_monitor_by_open_id(_user_id, _arg),
                 ensure_ascii=False, indent=2))
-        elif cmd == "send":
+        elif _cmd == "send":
             print("✅ 已发送：", json.dumps(
-                send_message_as_user(user_id, arg,
+                send_message_as_user(_user_id, _arg,
                                      " ".join(sys.argv[3:])),
                 ensure_ascii=False, indent=2))
         else:
             print("✅ 已登记：", json.dumps(
-                add_monitor_by_chat_id(user_id, arg),
+                add_monitor_by_chat_id(_user_id, _arg),
                 ensure_ascii=False, indent=2))
     except FeishuRateLimitError as e:
         print(f"⚠️ {e}")

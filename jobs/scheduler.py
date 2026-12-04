@@ -16,7 +16,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from agents.summarizer import summarize_doc
 from db import supabase
-from jobs.feishu_report import (
+from jobs.feishu.report import (
     get_token,
     parse_wiki_link,
     resolve_doc_id,

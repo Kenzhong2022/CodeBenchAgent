@@ -1,6 +1,8 @@
-"""飞书文档快照核心任务：导出 PDF -> 上传桶 -> 落库。
+"""飞书文档快照核心任务：导出 PDF -> 上传桶 -> 落库（应用身份 tenant_token）。
 
-双入口共享：CLI（test-feishu-docs.py）与 API（POST /api/reports/snapshots）。
+与包内其余子模块（用户身份 user_access_token）不同，本模块用 app_id/app_secret
+直换 tenant_access_token 调 OpenAPI。双入口共享：CLI（test-feishu-docs.py）与
+API（POST /api/reports/snapshots）。
 状态存 Supabase：doc_sync_state（revision，用于跳过未变更文档），
 运行记录 report_records（PDF 桶路径与直链记入 files）。
 """

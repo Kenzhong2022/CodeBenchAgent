@@ -11,7 +11,7 @@ from postgrest.exceptions import APIError
 
 from agents.llm import ALLOWED_MODELS
 from db import supabase
-from jobs.feishu_report import get_token, list_subtree_nodes, parse_wiki_link
+from jobs.feishu.report import get_token, list_subtree_nodes, parse_wiki_link
 from security import SESSION_COOKIE, decode_session_token
 
 router = APIRouter(prefix="/api/reports/schedules", tags=["后台-定时总结任务"])
