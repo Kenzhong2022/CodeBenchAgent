@@ -23,7 +23,9 @@ from jobs.feishu.auth import (
     is_authorized,
 )
 
-from ._common import current_user_id, origin_of
+from routers._common import current_user_id
+
+from ._common import origin_of
 
 router = APIRouter(prefix="/api/feishu-manager", tags=["后台-飞书鉴权"])
 

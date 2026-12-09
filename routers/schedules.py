@@ -12,20 +12,11 @@ from postgrest.exceptions import APIError
 from agents.llm import ALLOWED_MODELS
 from db import supabase
 from jobs.feishu.report import get_token, list_subtree_nodes, parse_wiki_link
-from security import SESSION_COOKIE, decode_session_token
+from routers._common import current_user_id
 
 router = APIRouter(prefix="/api/reports/schedules", tags=["后台-定时总结任务"])
 
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
-
-
-def _current_user_id(request: Request) -> str:
-    """@describe: 从会话 Cookie 解析当前登录用户 id；未登录 / 过期返回 401。"""
-    token = request.cookies.get(SESSION_COOKIE)
-    payload = decode_session_token(token) if token else None
-    if not payload:
-        raise HTTPException(status_code=401, detail="未登录或登录已过期")
-    return payload["sub"]
 
 
 def _validate(payload: dict) -> dict:
@@ -69,7 +60,7 @@ def save_schedule(request: Request, payload: dict = Body(...)):
     "time": "HH:mm", "weekday": 1~7(仅 weekly), "month_day": 1~28(仅 monthly),
     "enabled": bool}
     """
-    user_id = _current_user_id(request)
+    user_id = current_user_id(request)
     wiki_url = (payload.get("wiki_url") or "").strip()
     if not wiki_url:
         raise HTTPException(status_code=400, detail="缺少 wiki_url 参数")
@@ -120,7 +111,7 @@ def list_schedules(request: Request, wiki_url: str | None = None):
     可选 wiki_url：只返回与该链接一致、或任务文档位于该链接子树内的任务
     （过滤逻辑在后端完成，前端只做展示）；不传则返回全部任务。
     """
-    user_id = _current_user_id(request)
+    user_id = current_user_id(request)
     try:
         rows = (supabase.table("report_schedules")
                 .select("id,wiki_url,title,task_type,model,frequency,time,"
@@ -139,7 +130,7 @@ def list_schedules(request: Request, wiki_url: str | None = None):
 def set_schedule_enabled(request: Request, schedule_id: str,
                          payload: dict = Body(...)):
     """启用 / 停用一条定时任务（仅允许操作本人任务）。"""
-    user_id = _current_user_id(request)
+    user_id = current_user_id(request)
     enabled = payload.get("enabled")
     if not isinstance(enabled, bool):
         raise HTTPException(status_code=400, detail="enabled 需为布尔值")
@@ -157,7 +148,7 @@ def set_schedule_enabled(request: Request, schedule_id: str,
 @router.delete("/{schedule_id}")
 def delete_schedule(request: Request, schedule_id: str):
     """删除一条定时任务（仅允许操作本人任务）。"""
-    user_id = _current_user_id(request)
+    user_id = current_user_id(request)
     try:
         result = (supabase.table("report_schedules").delete()
                   .eq("id", schedule_id).eq("user_id", user_id).execute())

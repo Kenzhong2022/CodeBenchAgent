@@ -1,24 +1,13 @@
-"""飞书路由共享基建：会话解析、origin 推导、进程内滑动窗口限流。
+"""飞书路由共享基建：origin 推导、进程内滑动窗口限流。
 
-供鉴权 / 文档 / 对话三个分类子模块共用；此前散落在两个平级路由文件里、
-靠跨文件 import 私有函数互援（chat 路由 import manager 路由的
-_check_rate_limit / _current_user_id），收敛到此一处。
+会话解析（Cookie → user_id）已提升至 routers/_common.py 供全部路由共用，
+不再属于飞书家族；限流器（RateLimiter）目前仅飞书三个子模块使用，待出现
+第二个使用方时同样上提。
 """
 import threading
 import time
 
 from fastapi import HTTPException, Request
-
-from security import SESSION_COOKIE, decode_session_token
-
-
-def current_user_id(request: Request) -> str:
-    """@description: 从会话 Cookie 解析当前登录用户 id；未登录 / 过期返回 401。"""
-    token = request.cookies.get(SESSION_COOKIE)
-    payload = decode_session_token(token) if token else None
-    if not payload:
-        raise HTTPException(status_code=401, detail="未登录或登录已过期")
-    return payload["sub"]
 
 
 def origin_of(request: Request) -> str:

@@ -31,7 +31,9 @@ from jobs.feishu.docs import (
 )
 from jobs.feishu.stats import file_statistics
 
-from ._common import RateLimiter, current_user_id
+from routers._common import current_user_id
+
+from ._common import RateLimiter
 
 router = APIRouter(prefix="/api/feishu-manager", tags=["后台-飞书文档"])
 

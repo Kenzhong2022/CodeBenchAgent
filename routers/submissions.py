@@ -4,7 +4,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from postgrest.exceptions import APIError
 
 from db import supabase
-from security import SESSION_COOKIE, decode_session_token
+from routers._common import current_user_id
 
 router = APIRouter(prefix="/api/submissions", tags=["提交记录"])
 
@@ -68,11 +68,7 @@ def list_submissions(request: Request, mine: bool = False):
     未登录 / Cookie 无效返回 401（前端据此把统计显示为 0）。"""
     query = supabase.table("submissions").select("*")
     if mine:
-        token = request.cookies.get(SESSION_COOKIE)
-        payload = decode_session_token(token) if token else None
-        if not payload:
-            raise HTTPException(status_code=401, detail="未登录或登录已过期")
-        query = query.eq("account_id", payload["sub"])
+        query = query.eq("account_id", current_user_id(request))
     try:
         res = query.order("created_at", desc=False).execute()
     except APIError as e:

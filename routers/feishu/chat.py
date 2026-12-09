@@ -33,7 +33,9 @@ from jobs.feishu.chat import (
     send_message_as_user,
 )
 
-from ._common import RateLimiter, current_user_id
+from routers._common import current_user_id
+
+from ._common import RateLimiter
 
 router = APIRouter(prefix="/api/feishu-chat", tags=["后台-飞书对话"])
 

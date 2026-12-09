@@ -6,11 +6,11 @@ from fastapi import APIRouter, Body, HTTPException, Request, Response
 from postgrest.exceptions import APIError
 
 from db import supabase
+from routers._common import current_payload
 from security import (
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
     create_session_token,
-    decode_session_token,
     generate_verification_code,
     hash_password,
     verify_password,
@@ -268,10 +268,7 @@ def login(payload: dict = Body(...), response: Response = None):
 @router.get("/me")
 def me(request: Request):
     """读取会话 Cookie 返回当前登录用户；未登录 / 过期返回 401。"""
-    token = request.cookies.get(SESSION_COOKIE)
-    payload = decode_session_token(token) if token else None
-    if not payload:
-        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    payload = current_payload(request)
     return {
         "ok": True,
         "user": {

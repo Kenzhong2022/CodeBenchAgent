@@ -3,23 +3,13 @@
 触发与 CLI 共享 jobs.feishu.report.sync_doc_snapshot；本路由只做转发与查询。
 身份一律从会话 Cookie（cb_token）解析，前端不传用户 id。
 """
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException
 from postgrest.exceptions import APIError
 
 from db import supabase
 from jobs.feishu.report import parse_wiki_link, sync_doc_snapshot
-from security import SESSION_COOKIE, decode_session_token
 
 router = APIRouter(prefix="/api/reports", tags=["后台-日报"])
-
-
-def _current_user_id(request: Request) -> str:
-    """@describe: 从会话 Cookie 解析当前登录用户 id；未登录 / 过期返回 401。"""
-    token = request.cookies.get(SESSION_COOKIE)
-    payload = decode_session_token(token) if token else None
-    if not payload:
-        raise HTTPException(status_code=401, detail="未登录或登录已过期")
-    return payload["sub"]
 
 
 @router.post("/snapshots")
