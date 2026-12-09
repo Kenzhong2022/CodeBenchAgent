@@ -165,13 +165,18 @@ def create_oauth_state(user_id: str, redirect_uri: str) -> str:
 
 
 def consume_oauth_state(state: str) -> Dict[str, Any] | None:
-    """@description: 校验并删除 state（一次性）；不存在或超时返回 None。"""
-    rows = (supabase.table("feishu_oauth_states")
+    """@description: 原子消费 state：单条 DELETE ... RETURNING（PostgREST
+    Prefer: return=representation），删到即消费、未删到即不存在——并发重放下
+    只有一个请求能拿到行，等价于 Redis 的 GETDEL，无需进程锁。
+    拿到行后再校验 TTL（超时视为无效）；user_id 属主校验由路由层完成。
+    """
+    resp = (supabase.table("feishu_oauth_states")
+            .delete().eq("state", state)
             .select("state,user_id,redirect_uri,created_at")
-            .eq("state", state).limit(1).execute().data)
+            .execute())
+    rows = resp.data or []
     if not rows:
         return None
-    (supabase.table("feishu_oauth_states").delete().eq("state", state).execute())
     row = rows[0]
     try:
         created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
