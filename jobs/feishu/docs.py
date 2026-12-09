@@ -10,6 +10,7 @@
 （前端点刷新）跳过缓存读取强制回源，拉取后仍回写缓存。频控冷却期内直接
 抛错（不消耗飞书配额，让分钟级窗口得以静默重置）。
 """
+import logging
 import time
 from typing import Any, Dict, List, Tuple
 
@@ -22,9 +23,11 @@ from ._http import (
     api_get,
     api_post_json,
     call_with_rate_limit_wait,
-    logger,
 )
 from .auth import _get_open_id, get_user_token
+
+# 与 _http 同名的 logger（getLogger 返回同一实例），日志统一归到 "feishu" 域
+logger = logging.getLogger("feishu")
 
 
 def drive_files_for_user(user_id: str,
