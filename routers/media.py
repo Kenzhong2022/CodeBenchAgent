@@ -1,25 +1,24 @@
-import base64
 import posixpath
-import re
 from typing import Optional
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from postgrest.exceptions import APIError
 
 from db import supabase
+from routers._common import current_payload
+from storage_key_codec import decode_display_name, encode_display_name
 
-router = APIRouter(prefix="/api/admin/media", tags=["后台-媒体管理"])
+router = APIRouter(
+    prefix="/api/admin/media",
+    tags=["后台-媒体管理"],
+    # 切面鉴权：本 router 下所有端点统一在入口校验会话 Cookie，未登录 401
+    dependencies=[Depends(current_payload)],
+)
 
 # 固定使用公开读取的 media 桶：首访自动创建（幂等）
 MEDIA_BUCKET = "media"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 与 Supabase Storage 单文件默认上限一致
 ALLOWED_MIME_PREFIXES = ("image/", "video/", "audio/")
-# Supabase Storage 的 key 校验（InvalidKey）不接受中文等非 ASCII 字符：
-# 对象 key 只允许字母 / 数字 / 点 / 下划线 / 中划线
-UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
-# 含非安全字符的原始文件名编码为 base64url 存入 key，前缀 n_ 标记；
-# base64url 的字母表（含 - 与 _）是 Storage 合法字符集的子集，必定通过校验
-KEY_PREFIX = "n_"
 
 _bucket_ready = False
 
@@ -65,28 +64,6 @@ def _public_url(path: str) -> str:
     return supabase.storage.from_(MEDIA_BUCKET).get_public_url(path)
 
 
-def _object_key(display_name: str) -> str:
-    """由展示名推导 Storage 对象 key：纯安全字符的名称原样使用；
-    含中文等字符的名称整体 base64url 编码（前缀 n_ 标记）。
-    编码是单射：同名文件得到同一个 key，天然实现同名覆盖。"""
-    if not UNSAFE_KEY_CHARS.search(display_name):
-        return display_name
-    encoded = base64.urlsafe_b64encode(display_name.encode("utf-8")).decode("ascii")
-    return KEY_PREFIX + encoded.rstrip("=")
-
-
-def _display_name(key: str) -> str:
-    """由 key 还原展示名：n_ 前缀的 key 解码 base64url，其余原样返回。"""
-    if key.startswith(KEY_PREFIX):
-        blob = key[len(KEY_PREFIX):]
-        try:
-            padded = blob + "=" * (-len(blob) % 4)
-            return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-        except Exception:
-            pass
-    return key
-
-
 @router.get("")
 def list_objects(prefix: str = ""):
     """列出 prefix（文件夹路径）下的文件与子文件夹。"""
@@ -103,6 +80,9 @@ def list_objects(prefix: str = ""):
     result = []
     for item in items:
         name = item.get("name", "")
+        # .keep 占位对象不展示（仅用于让文件夹在 Storage 中真实存在）
+        if name == ".keep":
+            continue
         # 无 metadata 的条目是文件夹（storage list 约定）
         metadata = item.get("metadata")
         is_folder = metadata is None
@@ -127,9 +107,61 @@ def list_objects(prefix: str = ""):
         reverse=True,
     )
     # 展示名由 key 就地还原（中文名以编码形式存于 key）
-    for x in files:
-        x["displayName"] = _display_name(x["name"])
-    return {"ok": True, "prefix": folder_prefix, "items": folders + files}
+    for x in result:
+        x["displayName"] = decode_display_name(x["name"])
+
+    # 面包屑链路由后端组装：path 为导航用 prefix，name 为逐级解码后的展示名
+    breadcrumbs = [{"path": "", "name": "media"}]
+    parts = clean_prefix.split("/") if clean_prefix else []
+    for index, part in enumerate(parts):
+        breadcrumbs.append(
+            {
+                "path": "/".join(parts[: index + 1]) + "/",
+                "name": decode_display_name(part),
+            }
+        )
+    return {
+        "ok": True,
+        "prefix": folder_prefix,
+        "items": folders + files,
+        "breadcrumbs": breadcrumbs,
+    }
+
+
+def _list_all_objects(folder_prefix: str) -> list:
+    """递归列出 folder_prefix 下全部对象 key（含子目录），返回完整路径列表。"""
+    keys: list = []
+    stack = [folder_prefix]
+    while stack:
+        current = stack.pop()
+        offset = 0
+        while True:
+            try:
+                page = supabase.storage.from_(MEDIA_BUCKET).list(
+                    current, {"limit": 500, "offset": offset}
+                )
+            except APIError as e:
+                raise HTTPException(
+                    status_code=500, detail=f"读取媒体列表失败: {e.message}"
+                )
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"读取媒体列表失败: {e}")
+            if not page:
+                break
+            for item in page:
+                name = item.get("name", "")
+                if not name:
+                    continue
+                path = f"{current}{name}"
+                # 无 metadata 的条目是子文件夹，继续下探；否则记为对象
+                if item.get("metadata") is None:
+                    stack.append(f"{path}/")
+                else:
+                    keys.append(path)
+            if len(page) < 500:
+                break
+            offset += 500
+    return keys
 
 
 @router.post("/rename")
@@ -142,7 +174,7 @@ def rename_object(payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail="请提供 1-120 字符的名称")
     if "/" in new_name:
         raise HTTPException(status_code=400, detail="名称不能包含 /")
-    new_key = _object_key(new_name)
+    new_key = encodedecode_display_name(new_name)
     dst_dir = src.rpartition("/")[0]
     dst = f"{dst_dir}/{new_key}" if dst_dir else new_key
     if dst == src:
@@ -160,6 +192,82 @@ def rename_object(payload: dict = Body(...)):
         "displayName": new_name,
         "publicUrl": _public_url(dst),
     }
+
+
+@router.post("/create-folder")
+def create_folder(payload: dict = Body(...)):
+    """创建文件夹：Storage 无真实目录，以上传 <文件夹>/.keep 占位对象实现。"""
+    name = str(payload.get("name") or "").strip()
+    if not name or len(name) > 120:
+        raise HTTPException(status_code=400, detail="请提供 1-120 字符的文件夹名")
+    if "/" in name:
+        raise HTTPException(status_code=400, detail="文件夹名不能包含 /")
+    path = f"{encodedecode_display_name(name)}/.keep"
+    _ensure_bucket()
+    try:
+        supabase.storage.from_(MEDIA_BUCKET).upload(
+            path,
+            b"",
+            {"content-type": "text/plain", "upsert": "false"},
+        )
+    except APIError as e:
+        if "uplicate" in e.message or "lready exist" in e.message:
+            raise HTTPException(status_code=400, detail="同名文件夹已存在")
+        raise HTTPException(status_code=500, detail=f"创建文件夹失败: {e.message}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建文件夹失败: {e}")
+    return {"ok": True, "name": name, "path": path}
+
+
+@router.post("/rename-folder")
+def rename_folder(payload: dict = Body(...)):
+    """文件夹重命名：递归移动该前缀下全部对象（含 .keep 占位）到新前缀。"""
+    src = _sanitize_path(payload.get("from"))
+    new_name = str(payload.get("to") or "").strip()
+    if not new_name or len(new_name) > 120:
+        raise HTTPException(status_code=400, detail="请提供 1-120 字符的名称")
+    if "/" in new_name:
+        raise HTTPException(status_code=400, detail="名称不能包含 /")
+    new_key = encodedecode_display_name(new_name)
+    parent = src.rpartition("/")[0]
+    dst = f"{parent}/{new_key}" if parent else new_key
+    if dst == src:
+        raise HTTPException(status_code=400, detail="新名称与原名称相同")
+    old_prefix = f"{src}/"
+    new_prefix = f"{dst}/"
+    _ensure_bucket()
+    keys = _list_all_objects(old_prefix)
+    if not keys:
+        raise HTTPException(status_code=404, detail="文件夹不存在或为空")
+    for key in keys:
+        try:
+            supabase.storage.from_(MEDIA_BUCKET).move(
+                key, new_prefix + key[len(old_prefix):]
+            )
+        except APIError as e:
+            raise HTTPException(
+                status_code=500, detail=f"重命名失败: {e.message}（{key}）"
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"重命名失败: {e}（{key}）")
+    return {"ok": True, "path": dst, "displayName": new_name}
+
+
+@router.post("/delete-folder")
+def delete_folder(payload: dict = Body(...)):
+    """删除文件夹：递归删除该前缀下全部对象（含 .keep 占位）。"""
+    path = _sanitize_path(payload.get("path"))
+    _ensure_bucket()
+    keys = _list_all_objects(f"{path}/")
+    if not keys:
+        raise HTTPException(status_code=404, detail="文件夹不存在或已为空")
+    try:
+        removed = supabase.storage.from_(MEDIA_BUCKET).remove(keys)
+    except APIError as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {e.message}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {e}")
+    return {"ok": True, "removed": len(removed or [])}
 
 
 @router.post("/delete")
@@ -198,7 +306,7 @@ async def upload_file(file: UploadFile = File(...), prefix: str = Form("")):
     filename = filename.replace("\\", "_").strip()
     if not filename:
         raise HTTPException(status_code=400, detail="文件名不合法")
-    path = f"{folder_prefix}{_object_key(filename)}"
+    path = f"{folder_prefix}{encodedecode_display_name(filename)}"
     _ensure_bucket()
     try:
         supabase.storage.from_(MEDIA_BUCKET).upload(
