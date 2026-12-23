@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from dotenv import load_dotenv
 
 from jobs.scheduler import start_scheduler
-from routers import auth, crud, executor, media, problems, reports, schedules, submissions, summaries, users
+from routers import auth, crud, executor, media, problems, reports, schedules, submissions, summaries, users, xhs_posts
 from routers.feishu import router as feishu_router
 
 load_dotenv()
@@ -27,6 +27,7 @@ app.include_router(crud.router)
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(media.router)
+app.include_router(xhs_posts.router)
 app.include_router(reports.router)
 app.include_router(summaries.router)
 app.include_router(schedules.router)
