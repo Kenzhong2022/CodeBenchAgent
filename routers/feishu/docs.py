@@ -17,7 +17,7 @@
 维度 3 秒窗口（手动点击驱动，浏览不同文件互不影响）。未授权 401、
 飞书频控 429、远端错误 502。
 """
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from jobs.feishu._http import (
     FeishuAuthError,
@@ -31,11 +31,16 @@ from jobs.feishu.docs import (
 )
 from jobs.feishu.stats import file_statistics
 
-from routers._common import current_user_id
+from routers._common import current_payload, current_user_id
 
 from ._common import RateLimiter
 
-router = APIRouter(prefix="/api/feishu-manager", tags=["后台-飞书文档"])
+router = APIRouter(
+    prefix="/api/feishu-manager",
+    tags=["后台-飞书文档"],
+    # 切面鉴权：本 router 下所有端点统一在入口校验会话 Cookie，未登录 401
+    dependencies=[Depends(current_payload)],
+)
 
 # 列表接口入口限流：同一登录用户对同一接口 8 秒内只放行 1 次，
 # 前端连续刷新在入口即被拦截，不会穿透到飞书 API（防 99991400 频控）

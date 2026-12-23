@@ -2,15 +2,20 @@
 
 总结耗时约 10~60 秒（两段 LLM 调用），同步返回；上层由前端 loading 承接。
 """
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from postgrest.exceptions import APIError
 
 from db import supabase
 from jobs.feishu.report import parse_wiki_link, resolve_doc_id, get_token
 from agents.llm import ALLOWED_MODELS
 from agents.summarizer import summarize_doc
+from routers._common import current_payload
 
-router = APIRouter(prefix="/api/reports", tags=["后台-文档总结"])
+router = APIRouter(
+    prefix="/api/reports",
+    tags=["后台-文档总结"],
+    dependencies=[Depends(current_payload)],
+)
 
 
 def _resolve_doc_id(payload: dict) -> str:

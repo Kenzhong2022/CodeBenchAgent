@@ -16,7 +16,7 @@
 对前端透明；飞书侧频控由 jobs 层 call_with_rate_limit_wait 兜底）。
 断点轮询、Agent 草稿生成属于后续里程碑；发送接口即「确认代发」的最小形态。
 """
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from jobs.feishu._http import (
     FeishuAuthError,
@@ -33,11 +33,16 @@ from jobs.feishu.chat import (
     send_message_as_user,
 )
 
-from routers._common import current_user_id
+from routers._common import current_payload, current_user_id
 
 from ._common import RateLimiter
 
-router = APIRouter(prefix="/api/feishu-chat", tags=["后台-飞书对话"])
+router = APIRouter(
+    prefix="/api/feishu-chat",
+    tags=["后台-飞书对话"],
+    # 切面鉴权：本 router 下所有端点统一在入口校验会话 Cookie，未登录 401
+    dependencies=[Depends(current_payload)],
+)
 
 # 消息查看/发送独立限流（3 秒窗口，wait 模式），不与文档接口的 8 秒窗口共用：
 # 飞书侧消息列表配额宽松，本地窗口只防突发；飞书侧频控由 jobs 层兜底

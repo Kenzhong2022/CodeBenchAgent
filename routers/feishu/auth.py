@@ -10,7 +10,7 @@
 redirect_uri 由前端 origin 决定（转发层透传），需在飞书后台「重定向 URL」
 白名单登记，如 http://localhost:3000/api/admin/feishu-manager/oauth/callback。
 """
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from jobs.feishu._http import invalidate_user_cache
 from jobs.feishu.auth import (
@@ -23,11 +23,16 @@ from jobs.feishu.auth import (
     is_authorized,
 )
 
-from routers._common import current_user_id
+from routers._common import current_payload, current_user_id
 
 from ._common import origin_of
 
-router = APIRouter(prefix="/api/feishu-manager", tags=["后台-飞书鉴权"])
+router = APIRouter(
+    prefix="/api/feishu-manager",
+    tags=["后台-飞书鉴权"],
+    # 切面鉴权：本 router 下所有端点统一在入口校验会话 Cookie，未登录 401
+    dependencies=[Depends(current_payload)],
+)
 
 
 @router.get("/auth/status")
